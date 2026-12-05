@@ -59,12 +59,22 @@ def issue_token(db: Session, user: User, purpose: str, ttl_hours: int = 1):
     return raw
 
 def consume_token(db: Session, raw: str, purpose: str):
-    row = db.query(AuthToken).filter(AuthToken.token_hash == token_digest(raw), AuthToken.purpose == purpose, AuthToken.consumed_at.is_(None)).first()
     now = datetime.now(timezone.utc)
-    if not row or row.expires_at.replace(tzinfo=timezone.utc) <= now:
+    digest = token_digest(raw)
+    # A conditional UPDATE makes token consumption atomic under concurrent requests.
+    updated = db.query(AuthToken).filter(
+        AuthToken.token_hash == digest,
+        AuthToken.purpose == purpose,
+        AuthToken.consumed_at.is_(None),
+        AuthToken.expires_at > now,
+    ).update({AuthToken.consumed_at: now}, synchronize_session=False)
+    if updated != 1:
         raise HTTPException(status_code=400, detail="Token is invalid or expired.")
-    row.consumed_at = now
-    return db.query(User).filter(User.id == row.user_id).first()
+    user_id = db.query(AuthToken.user_id).filter(
+        AuthToken.token_hash == digest,
+        AuthToken.purpose == purpose,
+    ).scalar()
+    return db.query(User).filter(User.id == user_id).first()
 
 def create_session(response: Response, db: Session, user: User):
     session_token, csrf_token = random_token(), random_token()

@@ -6,6 +6,7 @@ const esc = value => String(value ?? "").replace(/[&<>"]/g, ch => ({"&":"&amp;",
 const PBKDF2_ITERATIONS = 600000;
 const VAULT_KEY = "vaultly_enc";
 const MAX_TOOL_INPUT = 1024 * 1024;
+const MAX_VAULT_PLAINTEXT_BYTES = 3 * 1024 * 1024;
 let moduleKey = null, moduleSalt = null, moduleEmail = "", moduleEntries = [], moduleIterations = PBKDF2_ITERATIONS, moduleLockTimer = null;
 
 function base64ToUtf8(value) {
@@ -41,8 +42,23 @@ async function persistModuleVault() {
   if(!moduleKey||!moduleSalt) return;
   const iv=crypto.getRandomValues(new Uint8Array(12));
   const plaintext=new TextEncoder().encode(JSON.stringify({version:1,entries:moduleEntries}));
+  if(plaintext.byteLength>MAX_VAULT_PLAINTEXT_BYTES) throw new Error("Vault exceeds the 3 MB safety limit.");
   const encrypted=await crypto.subtle.encrypt({name:"AES-GCM",iv},moduleKey,plaintext);
   localStorage.setItem(VAULT_KEY,JSON.stringify({v:1,email:moduleEmail,iter:moduleIterations,salt:bytesToBase64(moduleSalt),iv:bytesToBase64(iv),ct:bytesToBase64(new Uint8Array(encrypted))}));
+}
+function normalizeVaultEntries(entries) {
+  if(!Array.isArray(entries)||entries.length>5000) throw new Error("Vault contents are invalid; existing data was not changed.");
+  const seen=new Set();
+  return entries.map(entry=>{
+    if(!entry||typeof entry!=="object"||Array.isArray(entry)) throw new Error("Vault contents are invalid; existing data was not changed.");
+    const normalized={id:entry.id,title:entry.title,username:entry.username??"",password:entry.password??"",notes:entry.notes??""};
+    if(typeof normalized.id!=="string"||!normalized.id||normalized.id.length>100||seen.has(normalized.id)||typeof normalized.title!=="string"||!normalized.title.trim()||normalized.title.length>100||typeof normalized.username!=="string"||normalized.username.length>200||typeof normalized.password!=="string"||normalized.password.length>2000||typeof normalized.notes!=="string"||normalized.notes.length>2000) throw new Error("Vault contents are invalid; existing data was not changed.");
+    seen.add(normalized.id);return normalized;
+  });
+}
+async function replaceModuleEntries(nextEntries) {
+  const previous=moduleEntries;moduleEntries=nextEntries;
+  try{await persistModuleVault();}catch(error){moduleEntries=previous;throw error;}
 }
 async function unlockModuleVault(password,creating) {
   const raw=localStorage.getItem(VAULT_KEY);
@@ -51,10 +67,12 @@ async function unlockModuleVault(password,creating) {
     const decoded=validateVaultMetadata(meta),key=await deriveModuleKey(password,decoded.salt,meta.iter);
     let clear; try { clear=await crypto.subtle.decrypt({name:"AES-GCM",iv:decoded.iv},key,decoded.ciphertext); } catch { throw new Error("Incorrect master password or damaged vault."); }
     let payload; try { payload=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(clear)); } catch { throw new Error("Vault contents are damaged; existing data was not changed."); }
-    if(Array.isArray(payload)) payload={entries:payload.map((e,i)=>({id:String(e.id??crypto.randomUUID()),title:String(e.title||e.site||("Imported item "+(i+1))),username:String(e.user||e.username||""),password:String(e.pass||e.password||""),notes:String(e.notes||"")}))};
-    if(!payload||!Array.isArray(payload.entries)||payload.entries.some(e=>!e||typeof e!=="object"||typeof e.id!=="string"||typeof e.title!=="string")) throw new Error("Vault contents are invalid; existing data was not changed.");
-    moduleKey=key;moduleSalt=decoded.salt;moduleEmail=meta.email||"local@vaultly.invalid";moduleIterations=meta.iter;moduleEntries=payload.entries;
-    if(!meta.email||Array.isArray(JSON.parse(new TextDecoder().decode(clear)))) await persistModuleVault();
+    const wasLegacyArray=Array.isArray(payload);
+    if(wasLegacyArray) payload={entries:payload.map((e,i)=>({id:String(e.id??crypto.randomUUID()),title:String(e.title||e.site||("Imported item "+(i+1))),username:String(e.user||e.username||""),password:String(e.pass||e.password||""),notes:String(e.notes||"")}))};
+    if(!payload||!Array.isArray(payload.entries)) throw new Error("Vault contents are invalid; existing data was not changed.");
+    const normalizedEntries=normalizeVaultEntries(payload.entries);
+    moduleKey=key;moduleSalt=decoded.salt;moduleEmail=meta.email||"local@vaultly.invalid";moduleIterations=meta.iter;moduleEntries=normalizedEntries;
+    if(!meta.email||wasLegacyArray) await persistModuleVault();
   } else {
     if(!creating) throw new Error("No vault exists in this browser. Create one first.");
     moduleSalt=crypto.getRandomValues(new Uint8Array(16));moduleIterations=PBKDF2_ITERATIONS;moduleEmail="local@vaultly.invalid";moduleEntries=[];moduleKey=await deriveModuleKey(password,moduleSalt,moduleIterations);await persistModuleVault();
@@ -63,7 +81,12 @@ async function unlockModuleVault(password,creating) {
 function moduleToast(message) { const el=$("#toast");if(!el)return;el.textContent=message;el.classList.add("visible");clearTimeout(moduleToast.timer);moduleToast.timer=setTimeout(()=>el.classList.remove("visible"),2200); }
 function moduleStatus(message,error) { const el=$("#vaultAuthStatus");el.textContent=message;el.classList.toggle("error",!!error); }
 function resetModuleLock() { if(!moduleKey)return;clearTimeout(moduleLockTimer);moduleLockTimer=setTimeout(()=>{lockModuleVault();moduleToast("Vault locked after 5 minutes of inactivity");},300000); }
-function lockModuleVault() { moduleKey=null;moduleSalt=null;moduleEmail="";moduleEntries=[];clearTimeout(moduleLockTimer);renderModuleVault(); }
+function lockModuleVault() {
+  moduleKey=null;moduleSalt=null;moduleEmail="";moduleEntries=[];clearTimeout(moduleLockTimer);
+  ["masterPassword","masterPasswordConfirm","entryTitle","entryUsername","entryPassword","entryNotes"].forEach(id=>{const field=$("#"+id);if(field)field.value="";});
+  const saveButton=$("#saveEntry");if(saveButton){delete saveButton.dataset.edit;saveButton.textContent="Save credential →";}
+  renderModuleVault();
+}
 function renderModuleVault() {
   const opened=!!moduleKey;$("#vaultSetup").classList.toggle("hidden",opened);$("#vaultDashboard").classList.toggle("hidden",!opened);
   if(!opened){const exists=localStorage.getItem(VAULT_KEY)!==null;$("#vaultAuthTitle").textContent=exists?"Unlock your vault":"Create your vault";$("#vaultAuthDescription").textContent=exists?"Enter the master password for this browser's encrypted vault.":"Choose a strong master password. It stays on this device.";$("#confirmPasswordField").classList.toggle("hidden",exists);$("#vaultAuthButton").textContent=exists?"Unlock vault →":"Create encrypted vault →";return;}
@@ -75,15 +98,16 @@ function renderModuleEntries() {
   box.innerHTML=rows.map(e=>'<article class="vault-entry"><div class="vault-entry-main"><b>'+esc(e.title)+'</b><span>'+esc(e.username||"No username")+'</span></div><div class="vault-entry-actions"><button class="subtle-button" data-copy="'+esc(e.id)+'">Copy password</button><button class="subtle-button" data-edit="'+esc(e.id)+'">Edit</button><button class="subtle-button danger" data-delete="'+esc(e.id)+'">Delete</button></div></article>').join("");
   $$('[data-copy]').forEach(b=>b.onclick=()=>{const e=moduleEntries.find(x=>x.id===b.dataset.copy);if(e)navigator.clipboard.writeText(e.password).then(()=>moduleToast("Copied")).catch(()=>moduleToast("Clipboard unavailable"));resetModuleLock();});
   $$('[data-edit]').forEach(b=>b.onclick=()=>{const e=moduleEntries.find(x=>x.id===b.dataset.edit);if(!e)return;$("#entryTitle").value=e.title;$("#entryUsername").value=e.username;$("#entryPassword").value=e.password;$("#entryNotes").value=e.notes;$("#saveEntry").dataset.edit=e.id;$("#saveEntry").textContent="Update credential →";});
-  $$('[data-delete]').forEach(b=>b.onclick=async()=>{const e=moduleEntries.find(x=>x.id===b.dataset.delete);if(!e||!confirm("Delete this credential?"))return;moduleEntries=moduleEntries.filter(x=>x.id!==e.id);await persistModuleVault();renderModuleEntries();$("#vaultEntryCount").textContent=moduleEntries.length+" credentials";resetModuleLock();});
+  $$('[data-delete]').forEach(b=>b.onclick=async()=>{const e=moduleEntries.find(x=>x.id===b.dataset.delete);if(!e||!confirm("Delete this credential?"))return;try{await replaceModuleEntries(moduleEntries.filter(x=>x.id!==e.id));renderModuleEntries();$("#vaultEntryCount").textContent=moduleEntries.length+" credentials";resetModuleLock();}catch(error){moduleToast("Could not save vault: "+error.message);}});
 }
 function initModules() {
   $("#vaultAuthButton").onclick=async()=>{const password=$("#masterPassword").value,confirmPassword=$("#masterPasswordConfirm").value,creating=localStorage.getItem(VAULT_KEY)===null;if(password.length<12)return moduleStatus("Use at least 12 characters.",true);if(creating&&password!==confirmPassword)return moduleStatus("Passwords do not match.",true);const button=$("#vaultAuthButton");button.disabled=true;moduleStatus("Working…");try{await unlockModuleVault(password,creating);$("#masterPassword").value="";$("#masterPasswordConfirm").value="";moduleStatus("Vault unlocked.");renderModuleVault();resetModuleLock();}catch(e){moduleStatus(e.message,true);}finally{button.disabled=false;}};
   $("#lockVault").onclick=()=>{lockModuleVault();moduleStatus("Vault locked.");};
-  $("#saveEntry").onclick=async()=>{const title=$("#entryTitle").value.trim(),username=$("#entryUsername").value.trim(),password=$("#entryPassword").value,notes=$("#entryNotes").value.trim();if(!title||!password)return moduleToast("Service name and password are required");if((title+username+password+notes).length>12000)return moduleToast("Entry is too large");const id=$("#saveEntry").dataset.edit||crypto.randomUUID(),entry={id,title,username,password,notes};if($("#saveEntry").dataset.edit)moduleEntries=moduleEntries.map(e=>e.id===id?entry:e);else moduleEntries.push(entry);delete $("#saveEntry").dataset.edit;$("#saveEntry").textContent="Save credential →";["entryTitle","entryUsername","entryPassword","entryNotes"].forEach(id=>$("#"+id).value="");await persistModuleVault();renderModuleVault();resetModuleLock();moduleToast("Credential saved");};
+  $("#saveEntry").onclick=async()=>{const button=$("#saveEntry"),title=$("#entryTitle").value.trim(),username=$("#entryUsername").value.trim(),password=$("#entryPassword").value,notes=$("#entryNotes").value.trim();if(!title||!password)return moduleToast("Service name and password are required");if(title.length>100||username.length>200||password.length>2000||notes.length>2000)return moduleToast("One or more fields exceed the allowed length");const id=button.dataset.edit||crypto.randomUUID(),entry={id,title,username,password,notes},next=button.dataset.edit?moduleEntries.map(e=>e.id===id?entry:e):[...moduleEntries,entry];button.disabled=true;try{await replaceModuleEntries(next);delete button.dataset.edit;button.textContent="Save credential →";["entryTitle","entryUsername","entryPassword","entryNotes"].forEach(id=>$("#"+id).value="");renderModuleVault();resetModuleLock();moduleToast("Credential saved");}catch(error){moduleToast("Could not save vault: "+error.message);}finally{button.disabled=false;}};
   $("#cancelEdit").onclick=()=>{delete $("#saveEntry").dataset.edit;$("#saveEntry").textContent="Save credential →";["entryTitle","entryUsername","entryPassword","entryNotes"].forEach(id=>$("#"+id).value="");};
   $("#vaultSearch").oninput=renderModuleEntries;
   ["pointerdown","keydown","touchstart"].forEach(name=>document.addEventListener(name,()=>resetModuleLock(),{passive:true}));
+  document.addEventListener("visibilitychange",()=>{if(document.hidden&&moduleKey){lockModuleVault();moduleToast("Vault locked because the page was hidden");}});
   $("#runOsint").onclick=async()=>{const button=$("#runOsint");button.disabled=true;button.textContent="Investigating…";$("#osintResults").classList.add("hidden");try{const report=await runOsint($("#osintDomain").value);renderOsint(report);}catch(e){moduleToast(e.message);}finally{button.disabled=false;button.textContent="Investigate →";}};
   $("#copyOsint").onclick=()=>navigator.clipboard.writeText($("#osintRaw").textContent).then(()=>moduleToast("Report copied")).catch(()=>moduleToast("Clipboard unavailable"));
   $("#osintDomain").onkeydown=e=>{if(e.key==="Enter")$("#runOsint").click();};
@@ -95,8 +119,8 @@ async function dnsLookup(domain,type) {
 }
 async function runOsint(input) {
   const domain=validDomain(input);const registration=fetch("https://rdap.org/domain/"+encodeURIComponent(domain),{headers:{accept:"application/rdap+json, application/json"},signal:AbortSignal.timeout(10000)}).then(r=>{if(!r.ok)throw new Error("RDAP HTTP "+r.status);return r.json();}).catch(e=>({error:e.message}));
-  const pairs=await Promise.all([["A",dnsLookup(domain,"A")],["AAAA",dnsLookup(domain,"AAAA")],["MX",dnsLookup(domain,"MX")],["TXT",dnsLookup(domain,"TXT")],["NS",dnsLookup(domain,"NS")],["CAA",dnsLookup(domain,"CAA")]].map(async([t,p])=>[t,await p.catch(e=>({error:e.message}))]));
-  const [rdap]=await Promise.all([registration]);const report={domain,checkedAt:new Date().toISOString(),providers:{registration:"https://rdap.org/domain/",dns:"https://dns.google/resolve"},registration:rdap,dns:Object.fromEntries(pairs)};checkToolSize(JSON.stringify(report));return report;
+  const pairs=await Promise.all([["A",dnsLookup(domain,"A")],["AAAA",dnsLookup(domain,"AAAA")],["MX",dnsLookup(domain,"MX")],["TXT",dnsLookup(domain,"TXT")],["NS",dnsLookup(domain,"NS")],["CAA",dnsLookup(domain,"CAA")],["DMARC",dnsLookup("_dmarc."+domain,"TXT")]].map(async([t,p])=>[t,await p.catch(e=>({error:e.message}))]));
+  const [rdap]=await Promise.all([registration]);const dns=Object.fromEntries(pairs);const txt=dns.TXT?.answers||[];dns.SPF=dns.TXT?.error?{error:dns.TXT.error}:{status:dns.TXT?.status??null,answers:txt.filter(value=>/^\s*"?v=spf1(?:\s|;|"?$)/i.test(value))};dns.DMARC={...dns.DMARC,answers:(dns.DMARC?.answers||[]).filter(value=>/^\s*"?v=DMARC1(?:\s|;|"?$)/i.test(value))};const report={domain,checkedAt:new Date().toISOString(),providers:{registration:"https://rdap.org/domain/",dns:"https://dns.google/resolve"},registration:rdap,dns};checkToolSize(JSON.stringify(report));return report;
 }
 function renderOsint(report) {
   $("#osintTarget").textContent=report.domain;$("#osintTimestamp").textContent=new Date(report.checkedAt).toLocaleString();const records=Object.entries(report.dns).map(([type,result])=>[type,result.error||result.answers.join("\n")||"No answer returned"]);records.unshift(["RDAP",report.registration.error||((report.registration.nameservers||[]).map(n=>n.ldhName).filter(Boolean).join(", ")||"Registration data received")]);
